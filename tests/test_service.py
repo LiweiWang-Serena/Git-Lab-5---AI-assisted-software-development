@@ -20,3 +20,16 @@ def test_generate_response_rejects_invalid_input(monkeypatch):
 
     with pytest.raises(TypeError):
         service.generate_response(123)
+
+
+def test_generate_response_rejects_input_over_configured_limit(monkeypatch):
+    monkeypatch.setattr(
+        service,
+        "predict",
+        lambda text: pytest.fail("predict should not run for oversized input"),
+    )
+
+    too_long_text = "x" * (service.get_config()["max_input_length"] + 1)
+
+    with pytest.raises(ValueError):
+        service.generate_response(too_long_text)
