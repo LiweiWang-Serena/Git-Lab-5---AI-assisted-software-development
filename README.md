@@ -1,79 +1,123 @@
-# LLMOps Assignment 3: Deploying and Operating an LLM Service
+# Assignment 2: Building a Small-Scale Foundation Model from Scratch
 
-This assignment builds on PromptOps and ModelOps by turning a lightweight Hugging Face model into a small, testable inference service.
+A mini-GPT (decoder-only transformer) implemented in PyTorch and trained from
+scratch for next-token prediction on the tokenized dataset produced in
+Assignment 1 (GPT-2 BPE tokens from Wikipedia, CC-News, and OpenWebText).
 
-## Objective
+## Project structure
 
-You will practice the operational lifecycle:
-
-```text
-Model -> Inference Application -> API -> Testing -> Container -> Health/Metrics
+```
+.
+├── model.py            # MiniGPT: embeddings, causal multi-head attention, MLP, LayerNorm
+├── data.py             # loads Assignment 1 tokens, train/val split, (input, target) windows
+├── train.py            # training loop, perplexity evaluation, checkpoint save/load
+├── run_experiments.py  # hyperparameter experiments (one change at a time from a baseline)
+├── plot_results.py     # loss and perplexity curves
+├── evaluate.py         # reload a checkpoint, report perplexity, generate sample text
+├── requirements.txt
+├── results/            # per-run metrics (JSON) + summary.csv       (created by training)
+├── plots/              # training curves (PNG)                      (created by plot_results.py)
+└── mini_gpt_checkpoint.pt   # best model checkpoint                 (created by run_experiments.py)
 ```
 
-The goal is an understandable local service, not a production-scale platform. The instructor-selected model is configured as `sshleifer/tiny-gpt2` in `src/config.py`.
+## Model
+
+| Component | Setting (baseline) |
+|---|---|
+| Transformer blocks | 2 (pre-LayerNorm, residual connections) |
+| Embedding dimension | 128 |
+| Attention heads | 4 (causal multi-head self-attention, implemented from scratch) |
+| Positional encoding | learned positional embeddings |
+| Feed-forward | Linear(128 -> 512) -> GELU -> Linear(512 -> 128) |
+| Output | final LayerNorm -> linear head (weights tied to the token embedding) -> logits over 50,257 GPT-2 tokens |
+| Loss | cross-entropy for next-token prediction |
+| Optimizer | AdamW, gradient clipping at 1.0 |
+
+## Data
+
+`data.py` reads `tokenized_blocks.pt` from Assignment 1 (656,119 blocks x 512
+tokens) using memory mapping, so only the blocks that are needed are read from
+disk. By default it uses 4,000 blocks (~2M tokens), sampled as 40 evenly spaced
+segments of consecutive blocks so that all three domains are represented.
+EOS padding is removed (one EOS is kept as a document separator), every 10th
+segment is held out for validation, and the token stream is cut into
+non-overlapping windows of `seq_len` tokens, where the target is the input
+shifted by one position.
 
 ## Setup
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-make install
-```
-
-## Test-Driven Workflow
-
-The starter repository contains real tests and incomplete functions marked `# TODO: STUDENT IMPLEMENT`. Run the tests first; they should fail meaningfully before the TODOs are completed.
+The Assignment 1 virtual environment already has PyTorch. From this folder:
 
 ```bash
-make test
+source ../CS7374-Assignment-1-liwei/venv/bin/activate   # or create a new venv
+pip install -r requirements.txt
 ```
 
-For each failure, find the related TODO, ask GitHub Copilot for help, implement and review the change, and run the tests again. Model tests use fakes so ordinary unit tests do not download or execute the Hugging Face model.
-
-## Commands
+Set the path to the Assignment 1 dataset once (adjust to your machine):
 
 ```bash
-make install
-make test
-make lint
-make check
-make run
-make build
+DATA=../CS7374-Assignment-1-liwei/data/tokenized_blocks.pt
 ```
 
-Run `make check` and `make build` before submitting. The Docker image can be started with:
+## Running
 
 ```bash
-docker run -p 8000:8000 llmops-assignment-3
+# 1. Smoke test (200 blocks, 1 epoch) to check that everything runs
+python train.py --data_path $DATA --quick
+
+# 2. All hyperparameter experiments (8 runs, 4 epochs each)
+python run_experiments.py --data_path $DATA
+
+# 3. Loss and perplexity curves
+python plot_results.py
+
+# 4. Reload the best checkpoint, report perplexity, and generate text
+python evaluate.py
 ```
 
-## Local API Checks
-
-With `make run` running in another terminal:
+A single run with custom settings:
 
 ```bash
-curl http://localhost:8000/health
-curl -X POST http://localhost:8000/predict \
-  -H "Content-Type: application/json" \
-  -d '{"text":"The database connection is failing."}'
-curl http://localhost:8000/metrics
+python train.py --data_path $DATA --run_name my_run --lr 5e-4 --batch_size 64 --n_layer 1
 ```
 
-## Assignment Tasks
+If a run is interrupted, `python run_experiments.py --data_path $DATA --skip_existing`
+continues with the runs that have not finished yet. On Apple Silicon the
+scripts use the GPU (MPS) automatically; add `--device cpu` if MPS causes errors.
 
-Complete the TODOs in configuration, model loading and inference, service validation, FastAPI endpoints, request handling, and metrics. Load the model once at application lifetime rather than once per request. Keep model logic in `src/model.py`, application behavior in `src/service.py`, and HTTP concerns in `src/api.py`.
+## Hyperparameter experiments
 
-## Operational Analysis
+Each run changes one setting from the baseline (lr 1e-3, batch 32, 2 layers,
+128-dim embeddings, 4 heads, seq_len 128):
 
-Add your answers below after implementing the service:
+| Run | Change |
+|---|---|
+| baseline | - |
+| lr_5e-4 | learning rate 5e-4 |
+| batch_16 / batch_64 | batch size 16 / 64 |
+| layers_1 | 1 transformer layer |
+| embd_64 / embd_256 | embedding size 64 / 256 |
+| seq_64 | sequence length 64 |
 
-1. Why should the model be loaded once rather than for every request?
-2. Why is a health endpoint useful?
-3. What should happen when inference fails?
-4. Why should application logic be separated from the API layer?
-5. What metrics would you monitor in a real production LLM service?
-6. What limitations does this simple service have?
+## Metrics
 
-## Copilot Policy
+- Average training loss per epoch (token-weighted cross-entropy)
+- Validation loss and perplexity, where perplexity = exp(average cross-entropy per token)
+- Epoch 0 is the untrained model; its loss should be close to ln(50257) = 10.8
 
-GitHub Copilot may help with FastAPI, Pydantic, mocking, error handling, Docker, debugging, and Ruff. You remain responsible for understanding, reviewing, and testing the generated code.
+## Reproducibility
+
+All runs use seed 42 for weight initialization and data shuffling, and the
+exact configuration of every run is stored in `results/<run>.json` and inside
+each checkpoint.
+
+## Deliverables
+
+| Deliverable | File |
+|---|---|
+| Model implementation | `model.py` |
+| Training loop | `train.py` (`train_one_epoch`, `run_training`) |
+| Checkpoint saving/loading | `train.py` (`save_checkpoint`, `load_checkpoint`), `evaluate.py` |
+| Loss and perplexity logging | `train.py`, `results/*.json`, `results/summary.csv` |
+| Model checkpoint | `mini_gpt_checkpoint.pt` |
+| Visualizations | `plots/*.png` |
