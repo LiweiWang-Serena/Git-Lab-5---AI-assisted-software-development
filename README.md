@@ -1,123 +1,103 @@
-# Assignment 2: Building a Small-Scale Foundation Model from Scratch
+# LLMOps Assignment 3: Deploying and Operating an LLM Service
 
-A mini-GPT (decoder-only transformer) implemented in PyTorch and trained from
-scratch for next-token prediction on the tokenized dataset produced in
-Assignment 1 (GPT-2 BPE tokens from Wikipedia, CC-News, and OpenWebText).
+This assignment builds on PromptOps and ModelOps by turning a lightweight Hugging Face model into a small, testable inference service.
 
-## Project structure
+## Objective
 
-```
-.
-├── model.py            # MiniGPT: embeddings, causal multi-head attention, MLP, LayerNorm
-├── data.py             # loads Assignment 1 tokens, train/val split, (input, target) windows
-├── train.py            # training loop, perplexity evaluation, checkpoint save/load
-├── run_experiments.py  # hyperparameter experiments (one change at a time from a baseline)
-├── plot_results.py     # loss and perplexity curves
-├── evaluate.py         # reload a checkpoint, report perplexity, generate sample text
-├── requirements.txt
-├── results/            # per-run metrics (JSON) + summary.csv       (created by training)
-├── plots/              # training curves (PNG)                      (created by plot_results.py)
-└── mini_gpt_checkpoint.pt   # best model checkpoint                 (created by run_experiments.py)
+You will practice the operational lifecycle:
+
+```text
+Model -> Inference Application -> API -> Testing -> Container -> Health/Metrics
 ```
 
-## Model
-
-| Component | Setting (baseline) |
-|---|---|
-| Transformer blocks | 2 (pre-LayerNorm, residual connections) |
-| Embedding dimension | 128 |
-| Attention heads | 4 (causal multi-head self-attention, implemented from scratch) |
-| Positional encoding | learned positional embeddings |
-| Feed-forward | Linear(128 -> 512) -> GELU -> Linear(512 -> 128) |
-| Output | final LayerNorm -> linear head (weights tied to the token embedding) -> logits over 50,257 GPT-2 tokens |
-| Loss | cross-entropy for next-token prediction |
-| Optimizer | AdamW, gradient clipping at 1.0 |
-
-## Data
-
-`data.py` reads `tokenized_blocks.pt` from Assignment 1 (656,119 blocks x 512
-tokens) using memory mapping, so only the blocks that are needed are read from
-disk. By default it uses 4,000 blocks (~2M tokens), sampled as 40 evenly spaced
-segments of consecutive blocks so that all three domains are represented.
-EOS padding is removed (one EOS is kept as a document separator), every 10th
-segment is held out for validation, and the token stream is cut into
-non-overlapping windows of `seq_len` tokens, where the target is the input
-shifted by one position.
+The goal is an understandable local service, not a production-scale platform. The instructor-selected model is configured as `sshleifer/tiny-gpt2` in `src/config.py`.
 
 ## Setup
 
-The Assignment 1 virtual environment already has PyTorch. From this folder:
-
 ```bash
-source ../CS7374-Assignment-1-liwei/venv/bin/activate   # or create a new venv
-pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
+make install
 ```
 
-Set the path to the Assignment 1 dataset once (adjust to your machine):
+## Test-Driven Workflow
+
+The starter repository contains real tests and incomplete functions marked `# TODO: STUDENT IMPLEMENT`. Run the tests first; they should fail meaningfully before the TODOs are completed.
 
 ```bash
-DATA=../CS7374-Assignment-1-liwei/data/tokenized_blocks.pt
+make test
 ```
 
-## Running
+For each failure, find the related TODO, ask GitHub Copilot for help, implement and review the change, and run the tests again. Model tests use fakes so ordinary unit tests do not download or execute the Hugging Face model.
+
+## Commands
 
 ```bash
-# 1. Smoke test (200 blocks, 1 epoch) to check that everything runs
-python train.py --data_path $DATA --quick
-
-# 2. All hyperparameter experiments (8 runs, 4 epochs each)
-python run_experiments.py --data_path $DATA
-
-# 3. Loss and perplexity curves
-python plot_results.py
-
-# 4. Reload the best checkpoint, report perplexity, and generate text
-python evaluate.py
+make install
+make test
+make lint
+make check
+make run
+make build
 ```
 
-A single run with custom settings:
+Run `make check` and `make build` before submitting. The Docker image can be started with:
 
 ```bash
-python train.py --data_path $DATA --run_name my_run --lr 5e-4 --batch_size 64 --n_layer 1
+docker run -p 8000:8000 llmops-assignment-3
 ```
 
-If a run is interrupted, `python run_experiments.py --data_path $DATA --skip_existing`
-continues with the runs that have not finished yet. On Apple Silicon the
-scripts use the GPU (MPS) automatically; add `--device cpu` if MPS causes errors.
+## Local API Checks
 
-## Hyperparameter experiments
+With `make run` running in another terminal:
 
-Each run changes one setting from the baseline (lr 1e-3, batch 32, 2 layers,
-128-dim embeddings, 4 heads, seq_len 128):
+```bash
+curl http://localhost:8000/health
+curl -X POST http://localhost:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{"text":"The database connection is failing."}'
+curl http://localhost:8000/metrics
+```
 
-| Run | Change |
-|---|---|
-| baseline | - |
-| lr_5e-4 | learning rate 5e-4 |
-| batch_16 / batch_64 | batch size 16 / 64 |
-| layers_1 | 1 transformer layer |
-| embd_64 / embd_256 | embedding size 64 / 256 |
-| seq_64 | sequence length 64 |
+## Assignment Tasks
 
-## Metrics
+Complete the TODOs in configuration, model loading and inference, service validation, FastAPI endpoints, request handling, and metrics. Load the model once at application lifetime rather than once per request. Keep model logic in `src/model.py`, application behavior in `src/service.py`, and HTTP concerns in `src/api.py`.
 
-- Average training loss per epoch (token-weighted cross-entropy)
-- Validation loss and perplexity, where perplexity = exp(average cross-entropy per token)
-- Epoch 0 is the untrained model; its loss should be close to ln(50257) = 10.8
+## Operational Analysis
 
-## Reproducibility
+1. **Why should the model be loaded once rather than for every request?**
 
-All runs use seed 42 for weight initialization and data shuffling, and the
-exact configuration of every run is stored in `results/<run>.json` and inside
-each checkpoint.
+   Loading a model means reading its weights from disk or the network and moving them into memory, which can take seconds even for a small model. Doing that on every request would make each response slow and waste memory and CPU. In this service, the FastAPI `lifespan` handler calls `load_model()` once at startup, and `load_model()` caches the model and tokenizer in module-level variables, so every later request reuses them.
 
-## Deliverables
+2. **Why is a health endpoint useful?**
 
-| Deliverable | File |
-|---|---|
-| Model implementation | `model.py` |
-| Training loop | `train.py` (`train_one_epoch`, `run_training`) |
-| Checkpoint saving/loading | `train.py` (`save_checkpoint`, `load_checkpoint`), `evaluate.py` |
-| Loss and perplexity logging | `train.py`, `results/*.json`, `results/summary.csv` |
-| Model checkpoint | `mini_gpt_checkpoint.pt` |
-| Visualizations | `plots/*.png` |
+   `/health` gives operators and platforms such as Kubernetes or a load balancer a cheap way to check whether the service is alive and accepting requests, so they can route traffic away from or restart a broken instance. The current endpoint only confirms that the server responds. A production version could also report whether the model has finished loading.
+
+3. **What should happen when inference fails?**
+
+   The failure should be contained and reported clearly, without crashing the service. Invalid input is a client error, so the API returns 422 with a specific message such as "text must not be empty." A failure inside the model is a server error, so the API logs the full exception for developers and returns 500 with a generic "Inference failed" message, without exposing internal details. Only `RuntimeError` and `OSError` are treated as inference failures; other unexpected exceptions go to FastAPI's default handler. Latency is recorded in a `finally` block, so failed requests are still measured.
+
+4. **Why should application logic be separated from the API layer?**
+
+   `api.py` handles HTTP concerns (routes, status codes, JSON), `service.py` handles business rules (input validation and the response format), and `model.py` handles loading and inference. Each layer can change or be tested on its own. The tests show this: API tests replace `generate_response` with a fake, service tests replace `predict` with a fake, and model tests use a fake model and tokenizer, so the whole suite runs in under a second without downloading the model.
+
+5. **What metrics would you monitor in a real production LLM service?**
+
+   - Request rate, and error rate split into 4xx (client errors) and 5xx (server errors), since only 5xx means the service itself is broken.
+   - Latency percentiles such as p50, p95, and p99 instead of only the average, because an average can hide a small number of very slow requests.
+   - LLM-specific metrics: input and output token counts, time to first token, and tokens per second, which drive cost and perceived speed.
+   - Resource usage: CPU or GPU memory, queue length, and number of replicas.
+   - Output quality, tracked separately through offline evaluation or sampled review, because a fast and healthy service can still give wrong answers.
+
+6. **What limitations does this simple service have?**
+
+   - Metrics are kept in memory, reset on every restart, and only record request count and average latency. The `+=` updates are also not thread-safe, so concurrent requests could lose counts. A production service would use a library such as Prometheus.
+   - The model is downloaded when the container starts, so startup needs network access and is slow the first time.
+   - The `ValueError`/`TypeError` handler cannot distinguish bad user input from an internal bug that raises the same exception types; a custom validation exception would be more precise.
+   - There is no authentication or rate limiting, so anyone who can reach the port can use the model.
+   - `tiny-gpt2` is a test model: the response echoes the input and then repeats one word ("stairs") until it hits the 64-token limit, and there is no check on output quality.
+   - There is no request batching, so throughput is limited.
+
+## Copilot Policy
+
+GitHub Copilot may help with FastAPI, Pydantic, mocking, error handling, Docker, debugging, and Ruff. You remain responsible for understanding, reviewing, and testing the generated code.
